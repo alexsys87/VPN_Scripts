@@ -8,7 +8,7 @@
 | `deploy-hysteria2.sh` | Hysteria2 (QUIC, HTTP/3-маскировка) | **443/udp** | `hysteria-server` | `/root/hysteria2-deploy` | [hysteria2.md](hysteria2.md) |
 | `deploy-trusttunnel.sh` | TrustTunnel (протокол AdGuard VPN, HTTP/2 + HTTP/3) | **8443/tcp+udp** | `trusttunnel` | `/root/trusttunnel-deploy` | [trusttunnel.md](trusttunnel.md) |
 
-Скрипты спроектированы так, чтобы работать на одном сервере **одновременно** (порты по умолчанию не пересекаются: Xray — TCP 443, Hysteria2 — UDP 443, TrustTunnel — 8443).
+Скрипты спроектированы так, чтобы работать на одном сервере **одновременно** (порты по умолчанию не пересекаются: Xray — TCP 443, Hysteria2 — UDP 443, TrustTunnel — 8443, сервис подписок `vpn-sub` — TCP 2096).
 
 ## Требования
 
@@ -31,6 +31,17 @@ curl -fsSL https://raw.githubusercontent.com/alexsys87/VPN_Scripts/main/deploy-t
 ```
 
 После завершения скрипт печатает ссылки (`vless://`, `hysteria2://`, `tt://`) и сохраняет их в `links.txt` в рабочей папке. Ссылки можно импортировать в клиент вручную или по QR-коду из терминала.
+
+## Подписки
+
+Кроме ссылок, скрипты выдают **подписки** — адреса, по которым клиент сам скачивает и обновляет профиль (смена ключей, порта или сертификата больше не требует переимпорта):
+
+| Скрипт | Как устроено | Клиенты |
+|---|---|---|
+| `deploy-xray.sh`, `deploy-hysteria2.sh` | общий сервис `vpn-sub` на **TCP 2096**: `http://IP:2096/sub/<token>`, одна подписка на пользователя, в ней все протоколы сервера (VLESS-Reality + Hysteria2). Формат — base64-список, Clash Meta (mihomo) или sing-box, по `?format=` или по User-Agent | v2rayN, v2rayNG, Hiddify, Happ, Streisand, Shadowrocket, NekoBox, Karing, V2Box, FoXray, Clash Verge Rev, FlClash, Clash Meta for Android, Stash, sing-box (SFA/SFI/SFM) |
+| `deploy-trusttunnel.sh` | встроенная подписка TrustTunnel 1.3 (`[subscription]` в `vpn.toml`) на том же порту 8443, адрес встроен в каждую ссылку `tt://` | [FreeTunnel](https://github.com/alexsys87/freetunnel) 1.7+, приложения TrustTunnel |
+
+Адреса подписок — в `subscriptions.txt` в рабочей папке каждого скрипта. Отключить — `--no-sub` (запоминается). Подробности, HTTPS для `vpn-sub` (`--sub-domain`) и форматы — в [xray.md](xray.md#подписки), [hysteria2.md](hysteria2.md#подписки) и [trusttunnel.md](trusttunnel.md#подписка-freetunnel-и-приложения-trusttunnel).
 
 ### Передача параметров при запуске через pipe
 
@@ -84,6 +95,7 @@ sudo bash deploy-xray.sh
 | `--fix` | диагностика + безопасное автоисправление (рестарт сервиса, файрвол, hardening); конфиг и ключи не трогает |
 | `--uninstall` | удалить сервис, конфиги и правила файрвола |
 | `--no-harden` | не применять сетевой hardening (keepalive/MTU probing/MSS clamp/UDP-буферы) |
+| `--no-sub` / `--sub` | выключить / снова включить подписки (выбор запоминается) |
 | `--dry-run` | сгенерировать конфиг и ссылки, систему не менять |
 | `-h`, `--help` | справка |
 
@@ -108,6 +120,8 @@ sudo bash deploy-xray.sh
 
 Скрипты `hysteria2` и `trusttunnel` читают состояние Xray и проверяют конфликты портов, никогда не меняют конфиг и правила Xray. Все добавленные ими правила файрвола помечены тегами (`hysteria`, `trusttunnel`), и `--uninstall` удаляет только их.
 
+Сервис подписок `vpn-sub` общий для `xray` и `hysteria2`: каждый скрипт публикует и удаляет только профили своего протокола, правило файрвола помечено тегом `vpn-sub`, а сам сервис удаляется, когда подписок не остаётся ни у одного протокола.
+
 ## Устранение неполадок
 
 ```bash
@@ -116,4 +130,5 @@ sudo bash deploy-xray.sh --fix               # автоисправление
 journalctl -u xray -n 50                     # логи сервиса
 journalctl -u hysteria-server -n 50
 journalctl -u trusttunnel -n 50
+journalctl -u vpn-sub -n 50                  # сервис подписок
 ```
