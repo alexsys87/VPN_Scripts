@@ -40,6 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/alexsys87/VPN_Scripts/main/deploy-h
 | `--fix` | — | автоисправление (рестарт, hardening, файрвол, port hopping, продление LE-сертификата); пароли не меняет |
 | `--no-harden` | — | не применять hardening |
 | `--skip-test` | — | не запускать самотест |
+| `--no-sub`, `--sub-port`, `--sub-domain`, `--sub-cert`/`--sub-key` | см. [Подписки](#подписки) | управление подписками |
 | `--dry-run` | — | сгенерировать конфиг и ссылки, систему не менять |
 
 Версию можно зафиксировать: `HY_VERSION=2.14.0 bash deploy-hysteria2.sh`.
@@ -133,6 +134,52 @@ sudo bash deploy-hysteria2.sh --uninstall
 
 `--hop 20000-50000` добавляет правило iptables/nft, перенаправляющее весь UDP-диапазон на основной порт сервера. Диапазон должен лежать в 1024–65535 и не пересекаться с прослушиваемыми UDP-портами. Правила помечены тегом `hysteria-hop` и удаляются при `--uninstall`.
 
+## Подписки
+
+По умолчанию скрипт публикует **подписки** — ссылки, по которым клиентское приложение само скачивает профиль и периодически его обновляет. Их раздаёт маленький сервис `vpn-sub` (Python 3 из стандартной поставки, без зависимостей) на **TCP 2096**; `deploy-xray.sh` и `deploy-hysteria2.sh` публикуют в один и тот же сервис.
+
+- **Одна подписка на пользователя**: подписка N содержит пользователя N всех установленных протоколов. Если на сервере стоят и Xray, и Hysteria2, клиент получит оба профиля и сможет переключаться между ними (в Clash/sing-box — ещё и автовыбор по пингу).
+- **Адрес подписки не меняется** при повторных запусках, смене порта и даже при `--force`: клиенты просто обновляют подписку и получают новые ключи.
+- Адреса сохраняются в `subscriptions.txt` в рабочей папке, адрес первой подписки печатается в конце вместе с QR-кодом.
+
+Формат выбирается по `?format=` или автоматически по User-Agent приложения:
+
+| Адрес | Формат | Приложения |
+|---|---|---|
+| `http://IP:2096/sub/<token>` | авто: base64-список ссылок; Clash- и sing-box-приложения узнаются по User-Agent | v2rayN, v2rayNG, Hiddify, Happ, Streisand, Shadowrocket, NekoBox, Karing, V2Box, FoXray |
+| `…/sub/<token>?format=clash` | профиль Clash Meta (mihomo), YAML | Clash Verge Rev, FlClash, Clash Meta for Android, mihomo, Stash |
+| `…/sub/<token>?format=singbox` | профиль sing-box (JSON, для sing-box ≥ 1.12) | sing-box (SFA, SFI, SFM) |
+| `…/sub/<token>?format=plain` | ссылки текстом, без base64 | для проверки глазами |
+
+Сервис отвечает заголовками `profile-title` и `profile-update-interval: 12` (часов), которые понимают большинство клиентов. Неизвестные токены и любые другие пути получают 404; токены не пишутся в логи.
+
+### HTTPS для подписок
+
+По умолчанию подписки отдаются по **HTTP** (как в 3x-ui/Marzban): так их принимает любое приложение, но содержимое видно на пути. Чтобы закрыть его TLS, нужен домен, указывающий на сервер:
+
+```bash
+# сертификат Let's Encrypt уже получен (например, deploy-hysteria2.sh --domain vpn.example.com):
+sudo bash deploy-xray.sh --sub-domain vpn.example.com
+
+# или свой сертификат
+sudo bash deploy-xray.sh --sub-domain vpn.example.com --sub-cert /path/fullchain.pem --sub-key /path/privkey.pem
+```
+
+Сертификат Let's Encrypt копируется в `/var/lib/vpn-sub/tls` и обновляется deploy-hook'ом `/etc/letsencrypt/renewal-hooks/deploy/vpn-sub.sh`. Настройки сервиса (порт, HTTPS) запоминаются: повторный запуск любого из двух скриптов без `--sub-*` их не меняет.
+
+### Параметры подписок
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `--no-sub` | — | не публиковать подписки этого протокола (запоминается; включить обратно — `--sub`). Когда подписок не остаётся ни у одного протокола, сервис `vpn-sub` удаляется |
+| `--sub-port PORT` | `2096` | TCP-порт сервиса подписок (общий для Xray и Hysteria2) |
+| `--sub-domain DOMAIN` | — | раздавать по HTTPS с сертификатом для `DOMAIN` из `/etc/letsencrypt/live/DOMAIN` |
+| `--sub-cert FILE --sub-key FILE` | — | свой сертификат для `--sub-domain` |
+
+`--check` проверяет, что `vpn-sub` запущен, подписка отвечает и порт открыт; `--fix` перезапускает сервис и открывает порт. `--uninstall` убирает профили своего протокола, а сам сервис — только если подписок больше не осталось. `--dry-run` кладёт профили первого пользователя во всех форматах в `<workdir>/dry-run-sub/`.
+
+Профили Hysteria2 в подписке учитывают все настройки сервера: port hopping (`ports` в Clash, `server_ports` в sing-box, отдельная ссылка `… hop` в base64-списке), Salamander-обфускацию и закрепление самоподписанного сертификата (`pinSHA256` в ссылке, `fingerprint` в Clash, сам сертификат в `tls.certificate` для sing-box) — проверка сервера не отключается.
+
 ## Файлы и сервис
 
 | Что | Где |
@@ -143,6 +190,7 @@ sudo bash deploy-hysteria2.sh --uninstall
 | Сервис | `hysteria-server` — `systemctl status hysteria-server`, `journalctl -u hysteria-server -n 50` |
 | Hardening | `/etc/sysctl.d/99-hysteria-hardening.conf` (буферы UDP, MTU probing, BBR/fq) |
 | Ссылки, клиентский конфиг, бэкапы | `/root/hysteria2-deploy/` |
+| Подписки | сервис `vpn-sub` — `systemctl status vpn-sub`; код `/usr/local/lib/vpn-sub/server.py`, данные `/var/lib/vpn-sub/`, адреса — `subscriptions.txt` в рабочей папке |
 
 ## Заметки
 

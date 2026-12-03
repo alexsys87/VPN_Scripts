@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/alexsys87/VPN_Scripts/main/deploy-t
   | sudo bash -s -- --port 9443 --clients 5
 ```
 
-Результат: ссылки `tt://…` в терминале и в `/root/trusttunnel-deploy/links.txt`.
+Результат: ссылки `tt://…` в терминале и в `/root/trusttunnel-deploy/links.txt`. В каждую ссылку встроена **подписка** (см. [Подписка](#подписка-freetunnel-и-приложения-trusttunnel)), поэтому клиент [FreeTunnel](https://github.com/alexsys87/freetunnel) и приложения TrustTunnel сами подтягивают изменения настроек сервера.
 
 ## Параметры
 
@@ -30,6 +30,8 @@ curl -fsSL https://raw.githubusercontent.com/alexsys87/VPN_Scripts/main/deploy-t
 | `--hostname HOST` | случайный `www.<x>.com` | TLS-имя (SNI) для самоподписанного сертификата |
 | `--cert FILE --key FILE` | — | свой сертификат и ключ |
 | `--dns UPSTREAM` | `tls://1.1.1.1` | DNS-апстрим, прописываемый в клиентские ссылки |
+| `--no-sub` | — | не раздавать подписки (запоминается; включить обратно — `--sub`) |
+| `--sub-path PATH` | случайный `/sub-xxxxxxxxxxxxxxxx` | HTTP-путь подписки (сохраняется между запусками) |
 | `--archive FILE` | — | локальный `trusttunnel-*.tar.gz` вместо скачивания |
 | `--workdir DIR` | `/root/trusttunnel-deploy` | `links.txt` и бэкапы |
 | `--force` | — | пересоздать пользователей, пароли и самоподписанный сертификат |
@@ -118,6 +120,30 @@ sudo bash deploy-trusttunnel.sh --force
 sudo bash deploy-trusttunnel.sh --uninstall
 ```
 
+## Подписка (FreeTunnel и приложения TrustTunnel)
+
+TrustTunnel 1.3 умеет раздавать подписку сам: скрипт добавляет в `vpn.toml` секцию `[subscription]`, и endpoint на том же TLS-хосте и порту отвечает каждому пользователю JSON-документом с его текущими настройками:
+
+```
+https://<user>:<password>@<hostname>:<port>/sub-xxxxxxxxxxxxxxxx
+```
+
+- Доступ — по HTTP Basic auth с логином/паролем из `credentials.toml`; без них endpoint отвечает `401`, другим пользователям — только их собственные данные.
+- Адрес подписки **встраивается в каждую ссылку `tt://`** (формат ссылок v2, тег `0x0E`). [FreeTunnel](https://github.com/alexsys87/freetunnel) 1.7+ при импорте такой ссылки спрашивает, подписаться ли на обновления, хранит адрес в системном хранилище паролей и сам обновляет конфиг (раз в сутки или кнопкой *Refresh subscription*). Если сервер сменит IP, порт, hostname или сертификат, клиенту ничего переимпортировать не нужно.
+- С **самоподписанным** сертификатом (по умолчанию) импортируйте именно ссылку `tt://`: в ней закреплён сертификат, по нему FreeTunnel проверяет сервер подписки и подключается к нему по IP из ссылки. С сертификатом **Let's Encrypt** (`--domain`) работает и голый адрес (FreeTunnel: *Configs → + → Subscription…*), а в `subscriptions.txt` добавляются короткие ссылки `sub-only`, содержащие только адрес подписки.
+- Путь подписки случайный и сохраняется в `/opt/trusttunnel/.deploy-state`; адреса подписок не меняются при повторных запусках (при `--force` меняются пароли, а значит и адреса — раздайте новые ссылки).
+- Самотест после установки скачивает подписку первого пользователя через endpoint и проверяет документ так же, как FreeTunnel (версия 1, hostname сервера, пользователь, без `skip_verification`); `--check` повторяет эту проверку.
+
+Файлы в рабочей папке:
+
+| Файл | Что внутри |
+|---|---|
+| `links.txt` | ссылки `tt://` со встроенной подпиской — основной вариант |
+| `subscriptions.txt` | адреса подписок по пользователям (+ `sub-only`-ссылки для Let's Encrypt) |
+| `links-nosub.txt` | ссылки без подписки (формат v1) — для старых приложений, не знающих формат v2 |
+
+Подписки требуют endpoint ≥ 1.3.0 (по умолчанию ставится 1.3.1); со старой версией (`TT_VERSION=1.2.x`) скрипт предупреждает и выдаёт ссылки без подписки. Популярные клиенты (v2rayN, Hiddify, Clash и т.п.) протокол TrustTunnel не поддерживают, поэтому общий сервис подписок `vpn-sub` из скриптов Xray/Hysteria2 TrustTunnel не использует.
+
 ## Сертификаты
 
 | Режим | Как включить | Особенности |
@@ -135,7 +161,7 @@ sudo bash deploy-trusttunnel.sh --uninstall
 | Бинарник | `/opt/trusttunnel/trusttunnel_endpoint` |
 | Сервис | `trusttunnel` — `systemctl status trusttunnel`, `journalctl -u trusttunnel -n 50` |
 | Hardening | `/etc/sysctl.d/99-trusttunnel-hardening.conf` (UDP-буферы ≥ 7 МБ для QUIC, MTU probing, BBR/fq; MSS clamp — только если его ещё нет у Xray) |
-| Ссылки и бэкапы | `/root/trusttunnel-deploy/` |
+| Ссылки, подписки и бэкапы | `/root/trusttunnel-deploy/` — `links.txt`, `subscriptions.txt`, `links-nosub.txt` |
 
 ## Заметки
 

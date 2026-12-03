@@ -9,7 +9,8 @@
 # certificate, writes vpn.toml / hosts.toml / credentials.toml, a hardened
 # systemd unit and firewall rules (TCP+UDP), runs an end-to-end self-test with
 # the official CLI client (HTTP/2 and HTTP/3) and prints ready-to-use tt://
-# deep links (also saved to <workdir>/links.txt).
+# deep links (also saved to <workdir>/links.txt) with a built-in subscription
+# (TrustTunnel 1.3 [subscription], e.g. for FreeTunnel 1.7+).
 #
 # Usage:
 #   bash deploy-trusttunnel.sh [options]
@@ -26,6 +27,9 @@
 #   --cert FILE --key FILE
 #                     use an existing certificate chain + private key instead
 #   --dns UPSTREAM    DNS upstream put into client links (default: tls://1.1.1.1)
+#   --no-sub          do not serve subscriptions (remembered; --sub turns them back on)
+#   --sub-path PATH   HTTP path of the subscription (default: random /sub-xxxxxxxxxxxxxxxx,
+#                     kept across re-runs)
 #   --archive FILE    use a local trusttunnel-*.tar.gz instead of downloading
 #   --workdir DIR     where to store links.txt + backups (default: /root/trusttunnel-deploy)
 #   --force           regenerate users/passwords/self-signed cert even if a config exists (reset)
@@ -49,6 +53,13 @@
 #   * Tested on Debian 11/12 and Ubuntu 20.04/22.04/24.04 (systemd), x86_64 / aarch64.
 #   * Self-signed certs are embedded into the tt:// link (supported by the CLI client and
 #     the current TrustTunnel apps). For maximum camouflage use --domain with a real domain.
+#   * Subscriptions (on by default, endpoint >= 1.3.0): the endpoint itself serves each
+#     user's settings as JSON at https://<user>:<pass>@<hostname>:<port><path> (HTTP
+#     Basic auth, same TLS host and port as the VPN). The URL is embedded into every
+#     tt:// link, so FreeTunnel (1.7+) and the TrustTunnel apps refresh the config from
+#     it: after --force, a new IP/port or certificate, clients update themselves.
+#     <workdir>/subscriptions.txt lists the URLs; <workdir>/links-nosub.txt has plain
+#     links for older apps that do not know the v2 link format.
 #   * Anti-drop hardening (on by default, disable with --no-harden), same values as
 #     deploy-xray.sh so the two files never conflict:
 #       - large UDP socket buffers (QUIC/HTTP3 needs >= 7 MB);
@@ -81,6 +92,10 @@ SKIP_TEST="0"
 PORT_SET="0"
 TT_VERSION="${TT_VERSION:-1.3.1}"
 TT_CLIENT_VERSION="${TT_CLIENT_VERSION:-1.3.0}"
+SUB="1"
+SUB_SET=""
+SUB_PATH=""
+SUB_ACTIVE="0"
 
 XRAY_CFG="/usr/local/etc/xray/config.json"
 XRAY_WORKDIR="/root/xray-deploy"
@@ -126,6 +141,9 @@ while [ $# -gt 0 ]; do
     --cert)      CERT_IN="$2"; shift 2 ;;
     --key)       KEY_IN="$2"; shift 2 ;;
     --dns)       DNS_UP="$2"; shift 2 ;;
+    --no-sub)    SUB="0"; SUB_SET="0"; shift ;;
+    --sub)       SUB="1"; SUB_SET="1"; shift ;;
+    --sub-path)  SUB_PATH="$2"; shift 2 ;;
     --archive)   ARCHIVE="$2"; shift 2 ;;
     --workdir)   WORKDIR="$2"; shift 2 ;;
     --force)     FORCE="1"; shift ;;
@@ -169,12 +187,19 @@ load_state() {
       DOMAIN)    ST_DOMAIN="$v" ;;
       HOST)      ST_HOST="$v" ;;
       WORKDIR)   ST_WORKDIR="$v" ;;
+      SUB)       ST_SUB="$v" ;;
+      SUB_PATH)  ST_SUB_PATH="$v" ;;
     esac
   done < "$STATE_FILE"
   return 0
 }
-ST_CERT_MODE=""; ST_DOMAIN=""; ST_HOST=""; ST_WORKDIR=""
+ST_CERT_MODE=""; ST_DOMAIN=""; ST_HOST=""; ST_WORKDIR=""; ST_SUB=""; ST_SUB_PATH=""
 load_state || true
+[ -z "$SUB_SET" ] && [ "$ST_SUB" = "0" ] && SUB="0"   # --no-sub is remembered
+if [ -n "$SUB_PATH" ]; then
+  case "$SUB_PATH" in /?*) ;; *) die "--sub-path must start with / and be more than just /" ;; esac
+  case "$SUB_PATH" in *[!A-Za-z0-9/_.-]*) die "--sub-path may only contain A-Z a-z 0-9 / _ . -" ;; esac
+fi
 
 # a plain re-run keeps the certificate mode of the previous install
 if [ "$CERT_MODE" = "self-signed" ] && [ -z "$TT_HOST" ]; then
@@ -489,9 +514,11 @@ except Exception: print("")' "$DOMAIN")"
 # ---------- write configs ----------
 write_configs() {
   local dir="$1"
+  TTS_ON="$SUB_ACTIVE" TTS_PATH="$SUB_PATH" TTS_ADDR="$(sub_address)" TTS_NAME="TrustTunnel ${PUB_IP}" \
+  TTS_DNS="$DNS_UP" \
   python3 - "$dir" "$PORT" "$TT_HOST" "$CERT_PATH" "$KEY_PATH" "$(ipv6_available)" \
            "${#USERS[@]}" "${USERS[@]}" "${PASSES[@]}" <<'PY'
-import os, sys
+import json, os, sys
 d, port, host, cert, key, v6, n = sys.argv[1:8]
 n = int(n)
 users = sys.argv[8:8+n]
@@ -516,6 +543,20 @@ auth_failure_status_code = 407
 [listen_protocols.http2]
 
 [listen_protocols.quic]
+'''
+e = os.environ
+if e.get("TTS_ON") == "1":
+    q = json.dumps   # JSON strings are valid TOML basic strings
+    vpn += f'''
+# HTTPS subscription (TrustTunnel >= 1.3): each user's settings as JSON at
+# https://<user>:<pass>@{host}:{port}{e["TTS_PATH"]} (Basic auth, same TLS host/port)
+[subscription]
+enabled = true
+hostname = {q(host)}
+path = {q(e["TTS_PATH"])}
+address = {q(e["TTS_ADDR"])}
+name = {q(e["TTS_NAME"])}
+dns_upstreams = [{q(e["TTS_DNS"])}]
 '''
 hosts = f'''[[main_hosts]]
 hostname = "{host}"
@@ -544,6 +585,8 @@ CERT_MODE=$CERT_MODE
 DOMAIN=$DOMAIN
 HOST=$TT_HOST
 WORKDIR=$WORKDIR
+SUB=$SUB
+SUB_PATH=$SUB_PATH
 EOF
   chmod 0600 "$STATE_FILE"
 }
@@ -783,6 +826,101 @@ write_links() {
   log "links saved to $out"
 }
 
+# ---------- subscriptions (served by the endpoint itself, >= 1.3.0) ----------
+gen_sub_path() { python3 -c 'import secrets,string;a=string.ascii_lowercase+string.digits;print("/sub-"+"".join(secrets.choice(a) for _ in range(16)))'; }
+
+sub_address() { case "$PUB_IP" in *:*) echo "[${PUB_IP}]:${PORT}" ;; *) echo "${PUB_IP}:${PORT}" ;; esac; }
+
+tt_version() {   # version of the installed endpoint, else the one we would install
+  local v=""
+  [ -x "$TT_BIN" ] && v="$("$TT_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+  echo "${v:-$TT_VERSION}"
+}
+
+# SUB_ACTIVE / SUB_PATH for this run (SUB is the user's choice, kept in the state file)
+sub_prepare() {
+  SUB_ACTIVE="0"
+  [ "$SUB" = "1" ] || return 0
+  local v; v="$(tt_version)"
+  if [ "$(printf '%s\n' 1.3.0 "$v" | sort -V | head -n1)" != "1.3.0" ]; then
+    warn "endpoint v$v cannot serve subscriptions (needs >= 1.3.0); links are issued without one"
+    return 0
+  fi
+  [ -n "$SUB_PATH" ] || SUB_PATH="$ST_SUB_PATH"   # kept across re-runs, even --force
+  [ -n "$SUB_PATH" ] || SUB_PATH="$(gen_sub_path)"
+  SUB_ACTIVE="1"
+}
+
+# a copy of the config without [subscription], to export plain (v1) links for old apps
+plain_config_dir() {   # plain_config_dir SRC -> prints a temp dir
+  local src="$1" d; d="$(mktmp)"
+  awk '/^\[subscription\]/{skip=1; next} /^\[/{skip=0} !skip' "$src/vpn.toml" > "$d/vpn.toml"
+  cp "$src/hosts.toml" "$d/hosts.toml"
+  printf '%s' "$d"
+}
+
+sub_url_of() {   # sub_url_of DIR USER -> the subscription URL the endpoint exports
+  (cd "$1" && "$TT_BIN" "$1/vpn.toml" "$1/hosts.toml" -c "$2" -a "$(sub_address)" --format toml 2>/dev/null) \
+    | sed -n 's/^subscription_url = "\(.*\)"$/\1/p' | head -n1 || true
+}
+
+write_sub_files() {   # write_sub_files DIR -> subscriptions.txt + links-nosub.txt
+  local dir="$1" plain i u url only label
+  rm -f "$WORKDIR/subscriptions.txt" "$WORKDIR/links-nosub.txt"
+  [ "$SUB_ACTIVE" = "1" ] || return 0
+  plain="$(plain_config_dir "$dir")"
+  {
+    echo "# TrustTunnel subscriptions, served by the endpoint at path ${SUB_PATH} (tcp ${PORT})."
+    echo "# Every tt:// link in links.txt already carries its user's URL: importing the link"
+    echo "# into FreeTunnel (1.7+) or a TrustTunnel app keeps the config updated from it."
+    [ "$CERT_MODE" = "letsencrypt" ] \
+      && echo "# The URL alone also works (FreeTunnel: Configs -> + -> Subscription...), as does 'sub-only'." \
+      || echo "# The certificate is self-signed: import the tt:// link (it pins the certificate), not the bare URL."
+  } > "$WORKDIR/subscriptions.txt"
+  : > "$WORKDIR/links-nosub.txt"
+  for i in "${!USERS[@]}"; do
+    u="${USERS[$i]}"; label="${u}@${PUB_IP}"
+    url="$(sub_url_of "$dir" "$u")"
+    { echo; echo "# $u"; echo "url:      $url"; } >> "$WORKDIR/subscriptions.txt"
+    if [ "$CERT_MODE" = "letsencrypt" ]; then
+      only="$(cd "$dir" && "$TT_BIN" "$dir/vpn.toml" "$dir/hosts.toml" -c "$u" -a "$(sub_address)" \
+               --name "$label" --format deeplink --subscription-only 2>/dev/null \
+               | grep -m1 -o '^tt://[^[:space:]]*' || true)"
+      [ -n "$only" ] && echo "sub-only: $only" >> "$WORKDIR/subscriptions.txt"
+    fi
+    export_link "$plain" "$u" "$label" "${PUB_IP}:${PORT}" >> "$WORKDIR/links-nosub.txt" || true
+  done
+  chmod 0600 "$WORKDIR/subscriptions.txt" "$WORKDIR/links-nosub.txt"
+  log "subscription URLs saved to $WORKDIR/subscriptions.txt (plain links: links-nosub.txt)"
+}
+
+# GET the subscription of USER through the local endpoint; checks the JSON the way
+# FreeTunnel does (version 1, the server's hostname, this user, no skip_verification)
+sub_fetch_ok() {   # sub_fetch_ok USER PASS HOST PATH -> 0 if valid
+  local u="$1" p="$2" host="$3" path="$4" tls=(-k) body
+  [ "$CERT_MODE" = "self-signed" ] && [ -f "$INSTALL_DIR/certs/cert.pem" ] && tls=(--cacert "$INSTALL_DIR/certs/cert.pem")
+  [ "$CERT_MODE" = "letsencrypt" ] && tls=()
+  body="$(curl -fsS --noproxy '*' --max-time 10 "${tls[@]}" --connect-to "${host}:${PORT}:127.0.0.1:${PORT}" \
+            -u "${u}:${p}" "https://${host}:${PORT}${path}" 2>/dev/null)" || return 1
+  SUB_BODY="$body" python3 - "$host" "$u" <<'PY' 2>/dev/null
+import json, os, sys
+d = json.loads(os.environ["SUB_BODY"])
+host, user = sys.argv[1:3]
+assert d.get("version") == 1 and d.get("hostname") == host and d.get("username") == user
+assert d.get("password") and d.get("address") and d.get("skip_verification") is not True
+PY
+}
+
+sub_self_test() {
+  [ "$SUB_ACTIVE" = "1" ] || return 0
+  if sub_fetch_ok "${USERS[0]}" "${PASSES[0]}" "$TT_HOST" "$SUB_PATH"; then
+    log "subscription self-test OK (${USERS[0]} gets a valid JSON document)"
+  else
+    warn "subscription self-test FAILED: https://${TT_HOST}:${PORT}${SUB_PATH} did not return a valid document"
+    return 1
+  fi
+}
+
 # ---------- CLI client config (Linux/macOS/Windows trusttunnel_client) ----------
 write_client_config() {   # write_client_config OUT LISTENER(tun|socks:ADDR) PROTO ADDRESS
   local out="$1" listener="$2" proto="$3" addr="$4" cert_pem="" subj iss
@@ -880,6 +1018,22 @@ check_setup() {
     else
       warn "  [!!] TLS handshake on tcp/${PORT} failed"; issues=$((issues+1))
     fi
+  fi
+
+  # subscription served by the endpoint
+  if grep -q '^\[subscription\]' "$cfgdir/vpn.toml" 2>/dev/null; then
+    local sp sh pw
+    sp="$(sed -n '/^\[subscription\]/,/^\[/s/^path = "\(.*\)"$/\1/p' "$cfgdir/vpn.toml" | head -n1)"
+    sh="$(sed -n '/^\[subscription\]/,/^\[/s/^hostname = "\(.*\)"$/\1/p' "$cfgdir/vpn.toml" | head -n1)"
+    pw="$(sed -n 's/^password = "\(.*\)"$/\1/p' "$cfgdir/credentials.toml" | head -n1)"
+    CERT_MODE="${ST_CERT_MODE:-$CERT_MODE}"
+    if [ -n "$first_user" ] && sub_fetch_ok "$first_user" "$pw" "$sh" "$sp"; then
+      log "  [OK] subscription answers at ${sp} (user $first_user)"
+    else
+      warn "  [!!] subscription at ${sp:-?} does not answer with a valid document"; issues=$((issues+1))
+    fi
+  else
+    log "  [--] subscriptions off"
   fi
 
   # certificate expiry
@@ -1124,6 +1278,7 @@ if [ "$DRY_RUN" = "1" ]; then
   log "DRY RUN: no system changes"
   D="$WORKDIR/dry-run"; mkdir -p "$D"
   build_users
+  sub_prepare
   case "$CERT_MODE" in
     provided) cert_provided "$D" ;;
     letsencrypt) mkdir -p "$D/certs"; CERT_PATH="$D/certs/cert.pem"; KEY_PATH="$D/certs/key.pem"
@@ -1133,7 +1288,7 @@ if [ "$DRY_RUN" = "1" ]; then
   write_configs "$D"
   write_client_config "$WORKDIR/client.toml" tun http2 "${PUB_IP}:${PORT}"
   if [ -x "$TT_BIN" ] && [ "$CERT_MODE" != "letsencrypt" ]; then
-    write_links "$D"; echo "--- links ---"; cat "$WORKDIR/links.txt"
+    write_links "$D"; write_sub_files "$D"; echo "--- links ---"; cat "$WORKDIR/links.txt"
   else
     log "endpoint binary not installed: links are generated only on a real run"
   fi
@@ -1150,6 +1305,7 @@ if [ "$REUSE" = "1" ]; then
   log "(run with --force to rotate passwords/cert and issue new links)"
 fi
 build_users
+sub_prepare
 backup_existing
 
 case "$CERT_MODE" in
@@ -1163,8 +1319,11 @@ fix_perms
 write_state
 
 # the endpoint has no -test mode: exporting a client config parses every file
-(cd "$INSTALL_DIR" && "$TT_BIN" vpn.toml hosts.toml -c "${USERS[0]}" -a "${PUB_IP}:${PORT}" --format toml >/dev/null) \
-  || { rollback; die "generated config rejected by trusttunnel_endpoint"; }
+# (stderr is kept for errors only: with [subscription] the export always warns about --address)
+if ! EXPORT_ERR="$(cd "$INSTALL_DIR" && "$TT_BIN" vpn.toml hosts.toml -c "${USERS[0]}" -a "${PUB_IP}:${PORT}" --format toml 2>&1 >/dev/null)"; then
+  printf '%s\n' "$EXPORT_ERR" >&2
+  rollback; die "generated config rejected by trusttunnel_endpoint"
+fi
 log "config valid"
 
 write_unit
@@ -1181,6 +1340,7 @@ log "trusttunnel active on tcp+udp/${PORT}"
 open_firewall
 harden_network
 write_links "$INSTALL_DIR"
+write_sub_files "$INSTALL_DIR"
 write_client_config "$WORKDIR/client.toml" tun http2 "${PUB_IP}:${PORT}"
 log "CLI client config written to $WORKDIR/client.toml"
 
@@ -1192,6 +1352,7 @@ if [ "$SKIP_TEST" != "1" ] && ! self_test; then
   exit 2
 fi
 verify_xray_alive || warn "TrustTunnel is up, but check Xray: bash deploy-xray.sh --check"
+sub_self_test || warn "the VPN works; clients just will not auto-update until the subscription answers"
 
 echo
 log "DONE. TrustTunnel links (import into the TrustTunnel app / scan as QR):"
@@ -1206,6 +1367,10 @@ for i in "${!USERS[@]}"; do printf '    %s / %s\n' "${USERS[$i]}" "${PASSES[$i]}
 log "endpoint: ${PUB_IP}:${PORT} tcp+udp   hostname (SNI): $TT_HOST   cert: $CERT_MODE"
 log "configs: $INSTALL_DIR/{vpn,hosts,credentials}.toml   links: $WORKDIR/links.txt"
 log "CLI client: trusttunnel_client --config $WORKDIR/client.toml"
+if [ "$SUB_ACTIVE" = "1" ]; then
+  log "subscription: built into every tt:// link above (FreeTunnel 1.7+ / TrustTunnel apps refresh from it)"
+  log "subscription URLs: $WORKDIR/subscriptions.txt   plain links for older apps: $WORKDIR/links-nosub.txt"
+fi
 [ "$HARDEN" = "1" ] && log "hardening: $SYSCTL_FILE"
 [ -n "$XRAY_PORTS" ] && log "Xray untouched on port(s): ${XRAY_PORTS% }"
 exit 0

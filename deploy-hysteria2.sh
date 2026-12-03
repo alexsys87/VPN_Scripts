@@ -41,6 +41,14 @@
 #                     cert) and re-check; never rewrites the config or rotates passwords
 #   --no-harden       skip network hardening (UDP buffers / MTU probing / MSS clamp)
 #   --skip-test       do not run the end-to-end self-test
+#   --no-sub          do not publish subscriptions (remembered; --sub turns them back on)
+#   --sub-port PORT   TCP port of the subscription server vpn-sub (default: 2096)
+#   --sub-domain DOMAIN
+#                     serve subscriptions over HTTPS for DOMAIN, with its Let's Encrypt
+#                     certificate from /etc/letsencrypt/live/DOMAIN (e.g. the --domain of
+#                     this script) or with --sub-cert/--sub-key
+#   --sub-cert FILE --sub-key FILE
+#                     certificate chain + key for --sub-domain
 #   --dry-run         generate config + links, do not touch the system
 #   -h, --help        show this help
 #
@@ -53,6 +61,13 @@
 #     certificate, so links stay valid. Use --force to rotate everything.
 #   * Self-signed certs are pinned in the link (insecure=1 + pinSHA256), so the client
 #     still verifies the server. Clients without pinSHA256 support fall back to insecure.
+#   * Subscriptions (on by default): a small service, vpn-sub (python3, tcp/2096),
+#     serves one URL per user, /sub/<token>, as a base64 link list (v2rayN, v2rayNG,
+#     Hiddify, Happ, Streisand, Shadowrocket, NekoBox...), a Clash Meta (mihomo)
+#     profile or a sing-box profile (by ?format= or the app's User-Agent), with port
+#     hopping, obfs and the certificate pin. The URLs are saved to
+#     <workdir>/subscriptions.txt and survive re-runs and --force. deploy-xray.sh
+#     publishes into the same service: subscription N carries both protocols.
 #   * Hardening uses the same sysctl values as the other two scripts (no conflicts).
 #   * Tested on Debian 11/12 and Ubuntu 20.04/22.04/24.04 (systemd), amd64 / arm64.
 #
@@ -83,6 +98,14 @@ SKIP_TEST="0"
 PORT_SET="0"
 HOP_SET="0"
 HY_VERSION="${HY_VERSION:-2.14.0}"
+SUB="1"
+SUB_SET=""
+SUB_PORT="2096"
+SUB_PORT_SET="0"
+SUB_DOMAIN=""
+SUB_CERT=""
+SUB_KEY=""
+VSUB_SELF_PROTO="udp"   # our VPN port is UDP: the same TCP number is fine for vpn-sub
 
 HY_BIN="/usr/local/bin/hysteria"
 CONF_DIR="/etc/hysteria"
@@ -144,6 +167,12 @@ while [ $# -gt 0 ]; do
     --fix)       FIX="1"; shift ;;
     --no-harden) HARDEN="0"; shift ;;
     --skip-test) SKIP_TEST="1"; shift ;;
+    --no-sub)    SUB="0"; SUB_SET="0"; shift ;;
+    --sub)       SUB="1"; SUB_SET="1"; shift ;;
+    --sub-port)  SUB_PORT="$2"; SUB_PORT_SET="1"; shift 2 ;;
+    --sub-domain) SUB_DOMAIN="$2"; shift 2 ;;
+    --sub-cert)  SUB_CERT="$2"; shift 2 ;;
+    --sub-key)   SUB_KEY="$2"; shift 2 ;;
     --dry-run)   DRY_RUN="1"; shift ;;
     -h|--help)   usage ;;
     *) die "unknown option: $1 (try --help)" ;;
@@ -175,7 +204,7 @@ CERT_MODE="self-signed"
 [ -n "$CERT_IN" ] && CERT_MODE="provided"
 
 # ---------- state of a previous install ----------
-ST_CERT_MODE=""; ST_DOMAIN=""; ST_HOST=""; ST_WORKDIR=""; ST_HOP=""; ST_OBFS=""; ST_MASQ=""
+ST_CERT_MODE=""; ST_DOMAIN=""; ST_HOST=""; ST_WORKDIR=""; ST_HOP=""; ST_OBFS=""; ST_MASQ=""; ST_SUB=""
 load_state() {
   [ -f "$STATE_FILE" ] || return 1
   local k v
@@ -189,6 +218,7 @@ load_state() {
       HOP)       ST_HOP="$v" ;;
       OBFS)      ST_OBFS="$v" ;;
       MASQ)      ST_MASQ="$v" ;;
+      SUB)       ST_SUB="$v" ;;
     esac
   done < "$STATE_FILE"
   return 0
@@ -206,6 +236,7 @@ fi
 if [ "$HOP_SET" = "0" ] && [ -n "$ST_HOP" ]; then HOP="$ST_HOP"; HOP_LO="${HOP%-*}"; HOP_HI="${HOP#*-}"; fi
 [ "$OBFS" = "0" ] && [ "$ST_OBFS" = "1" ] && OBFS="1"
 [ -z "$MASQ" ] && [ -n "$ST_MASQ" ] && MASQ="$ST_MASQ"
+[ -z "$SUB_SET" ] && [ "$ST_SUB" = "0" ] && SUB="0"   # --no-sub is remembered
 
 # ---------- prerequisites ----------
 ensure_prereqs() {
@@ -540,6 +571,7 @@ WORKDIR=$WORKDIR
 HOP=$HOP
 OBFS=$OBFS
 MASQ=$MASQ
+SUB=$SUB
 EOF
   chmod 0600 "$STATE_FILE"
 }
@@ -822,6 +854,728 @@ open(out, "w").write("\n".join(L) + "\n")
 PY
 }
 
+# ---------- subscriptions ----------
+# >>> vpn-sub: shared subscription server >>>
+# This block is identical in deploy-xray.sh and deploy-hysteria2.sh: both scripts
+# publish their client profiles into one service (vpn-sub, tcp/2096 by default).
+# Subscription N (/sub/<token>) holds user N of every protocol installed on the
+# server. The token is an HMAC of the slot number with a random server secret, so
+# subscription URLs survive re-runs and even --force key rotation: clients just
+# refresh and receive the new keys.
+# Needs: log/warn/die/mktmp, PUB_IP, WORKDIR, SUB, SUB_PORT, SUB_PORT_SET,
+#        SUB_DOMAIN, SUB_CERT, SUB_KEY from the including script.
+VSUB_STATE="/var/lib/vpn-sub"
+VSUB_LIB="/usr/local/lib/vpn-sub"
+VSUB_PY="$VSUB_LIB/server.py"
+VSUB_UNIT="/etc/systemd/system/vpn-sub.service"
+VSUB_USER="vpnsub"
+VSUB_FW_TAG="vpn-sub"
+VSUB_LE_HOOK="/etc/letsencrypt/renewal-hooks/deploy/vpn-sub.sh"
+VSUB_DEFAULT_PORT="2096"
+
+vsub_write_py() {   # vsub_write_py FILE
+  mkdir -p "$(dirname "$1")"
+  cat > "$1" <<'VSUBPY'
+#!/usr/bin/env python3
+# vpn-sub: subscription server for deploy-xray.sh and deploy-hysteria2.sh.
+# Serves /sub/<token> as a base64 link list (v2rayN/v2rayNG/Hiddify/Streisand/
+# Shadowrocket/NekoBox/Happ/Karing...), a Clash Meta (mihomo) profile or a
+# sing-box profile, picked by ?format= or by the client's User-Agent.
+# Python 3 standard library only.
+import argparse, base64, hashlib, hmac, json, os, re, socket, ssl, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlsplit
+
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+PROTO_ORDER = ("xray", "hysteria2")
+FORMATS = ("base64", "plain", "clash", "singbox")
+PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+           "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10", "::1/128")
+TEST_URL = "https://www.gstatic.com/generate_204"
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def secret(state):
+    with open(os.path.join(state, "secret"), "rb") as f:
+        return f.read().strip()
+
+
+def token(key, slot):
+    d = hmac.new(key, f"slot:{slot}".encode(), hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(d).rstrip(b"=").decode()
+
+
+def protos(state):
+    try:
+        names = os.listdir(os.path.join(state, "nodes"))
+    except OSError:
+        return []
+    return sorted(names, key=lambda p: (PROTO_ORDER.index(p) if p in PROTO_ORDER else 99, p))
+
+
+def slots(state):
+    found = set()
+    for p in protos(state):
+        for fn in os.listdir(os.path.join(state, "nodes", p)):
+            m = re.match(r"^([0-9]{1,4})\.json$", fn)
+            if m:
+                found.add(int(m.group(1)))
+    return sorted(found)
+
+
+def find_slot(state, tok):
+    key = secret(state)
+    hit = None
+    for s in slots(state):
+        if hmac.compare_digest(token(key, s), tok):
+            hit = s
+    return hit
+
+
+def nodes(state, slot):
+    out = []
+    for p in protos(state):
+        n = read_json(os.path.join(state, "nodes", p, f"{slot}.json"))
+        if isinstance(n, dict):
+            out.append(n)
+    return out
+
+
+def unique(items, key):
+    seen = {}
+    for it in items:
+        base = it[key]
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        if n:
+            it[key] = f"{base} ({n + 1})"
+    return items
+
+
+# ---- renderers ----
+def r_plain(ns):
+    return "".join(u + "\n" for n in ns for u in n.get("uris", []))
+
+
+def r_base64(ns):
+    return base64.b64encode(r_plain(ns).encode()).decode()
+
+
+def y_scalar(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def y_lines(obj, ind=0):
+    pad, out = "  " * ind, []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)) and v:
+                out.append(f"{pad}{k}:")
+                out += y_lines(v, ind + 1)
+            elif isinstance(v, dict):
+                out.append(f"{pad}{k}: {{}}")
+            elif isinstance(v, list):
+                out.append(f"{pad}{k}: []")
+            else:
+                out.append(f"{pad}{k}: {y_scalar(v)}")
+    else:
+        for v in obj:
+            if isinstance(v, dict) and v:
+                sub = y_lines(v, ind + 1)
+                out.append(f"{pad}- {sub[0].lstrip()}")
+                out += sub[1:]
+            elif isinstance(v, (dict, list)):
+                out.append(f"{pad}- {json.dumps(v)}")
+            else:
+                out.append(f"{pad}- {y_scalar(v)}")
+    return out
+
+
+def r_clash(ns):
+    proxies = unique([dict(p) for n in ns for p in n.get("clash", [])], "name")
+    names = [p["name"] for p in proxies]
+    cfg = {
+        "mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "warning",
+        "ipv6": True, "unified-delay": True, "tcp-concurrent": True,
+        "dns": {"enable": True, "ipv6": True, "enhanced-mode": "fake-ip",
+                "fake-ip-range": "198.18.0.1/16",
+                "default-nameserver": ["1.1.1.1", "8.8.8.8"],
+                "nameserver": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]},
+        "proxies": proxies,
+        "proxy-groups": [
+            {"name": "PROXY", "type": "select", "proxies": ["AUTO"] + names},
+            {"name": "AUTO", "type": "url-test", "url": TEST_URL, "interval": 300,
+             "tolerance": 50, "proxies": names}],
+        "rules": [f"IP-CIDR{'6' if ':' in c else ''},{c},DIRECT,no-resolve" for c in PRIVATE]
+                 + ["MATCH,PROXY"],
+    }
+    return "# generated by vpn-sub\n" + "\n".join(y_lines(cfg)) + "\n"
+
+
+def r_singbox(ns):
+    obs = unique([dict(o) for n in ns for o in n.get("singbox", [])], "tag")
+    tags = [o["tag"] for o in obs]
+    cfg = {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {"servers": [{"type": "https", "tag": "dns-remote", "server": "1.1.1.1",
+                             "detour": "proxy"},
+                            {"type": "local", "tag": "dns-local"}],
+                "final": "dns-remote"},
+        "inbounds": [{"type": "tun", "tag": "tun-in",
+                      "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                      "mtu": 9000, "auto_route": True, "strict_route": True, "stack": "mixed"},
+                     {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1",
+                      "listen_port": 2080}],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["auto"] + tags,
+                       "default": "auto"},
+                      {"type": "urltest", "tag": "auto", "outbounds": tags, "url": TEST_URL,
+                       "interval": "5m"}] + obs + [{"type": "direct", "tag": "direct"}],
+        "route": {"rules": [{"action": "sniff"},
+                            {"protocol": "dns", "action": "hijack-dns"},
+                            {"ip_is_private": True, "outbound": "direct"}],
+                  "final": "proxy", "auto_detect_interface": True,
+                  "default_domain_resolver": "dns-local"},
+    }
+    return json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+
+
+RENDER = {"base64": (r_base64, "text/plain; charset=utf-8"),
+          "plain": (r_plain, "text/plain; charset=utf-8"),
+          "clash": (r_clash, "text/yaml; charset=utf-8"),
+          "singbox": (r_singbox, "application/json; charset=utf-8")}
+
+
+def detect(ua):
+    u = ua.lower()
+    if any(s in u for s in ("clash", "mihomo", "stash", "flclash", "koala")):
+        return "clash"
+    if "sing-box" in u or re.match(r"^sf[aimt]/", u):
+        return "singbox"
+    return "base64"
+
+
+def title_of(ns, slot):
+    server = next((n.get("server") for n in ns if n.get("server")), "")
+    return f"VPN {server} #{slot}".strip()
+
+
+# ---- HTTP ----
+class Handler(BaseHTTPRequestHandler):
+    server_version = "nginx"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    timeout = 15
+
+    def version_string(self):
+        return "nginx"
+
+    def log_message(self, *args):  # never log tokens
+        pass
+
+    def reply(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=(), send_body=True):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def handle_one(self, send_body):
+        state = self.server.state
+        u = urlsplit(self.path)
+        parts = u.path.strip("/").split("/")
+        if len(parts) != 2 or parts[0] != "sub" or not TOKEN_RE.match(parts[1]):
+            return self.reply(404, b"Not Found\n", send_body=send_body)
+        slot = find_slot(state, parts[1])
+        ns = nodes(state, slot) if slot is not None else []
+        if not ns:
+            return self.reply(404, b"Not Found\n", send_body=send_body)
+        fmt = (parse_qs(u.query).get("format") or [""])[0].lower()
+        if fmt not in FORMATS:
+            fmt = detect(self.headers.get("User-Agent", ""))
+        fn, ctype = RENDER[fmt]
+        body = fn(ns).encode()
+        title = title_of(ns, slot)
+        ext = {"clash": "yaml", "singbox": "json"}.get(fmt, "txt")
+        headers = [("profile-update-interval", "12"),
+                   ("profile-title", "base64:" + base64.b64encode(title.encode()).decode()),
+                   ("Content-Disposition",
+                    f"attachment; filename*=UTF-8''{quote(title.replace(' ', '_'))}.{ext}")]
+        self.reply(200, body, ctype, headers, send_body)
+
+    def do_GET(self):
+        self.handle_one(True)
+
+    def do_HEAD(self):
+        self.handle_one(False)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        pass  # scanners and failed TLS handshakes are not worth a traceback
+
+
+def serve(state):
+    conf = read_json(os.path.join(state, "server.conf"), {}) or {}
+    port = int(conf.get("port", 2096))
+    try:
+        Server.address_family = socket.AF_INET6
+        srv = Server(("::", port), Handler, bind_and_activate=False)
+        srv.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        srv.server_bind()
+        srv.server_activate()
+    except OSError:
+        Server.address_family = socket.AF_INET
+        srv = Server(("0.0.0.0", port), Handler)
+    srv.state = state
+    if conf.get("tls"):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(os.path.join(state, "tls", "cert.pem"),
+                            os.path.join(state, "tls", "key.pem"))
+        # the handshake runs in the request thread, so a slow client cannot stall accept()
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    print(f"vpn-sub listening on tcp/{port} ({'https' if conf.get('tls') else 'http'})", flush=True)
+    srv.serve_forever()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=("serve", "token", "render"))
+    ap.add_argument("--state", default="/var/lib/vpn-sub")
+    ap.add_argument("--slot", type=int, default=1)
+    ap.add_argument("--format", default="base64", choices=FORMATS)
+    a = ap.parse_args()
+    if a.cmd == "serve":
+        serve(a.state)
+    elif a.cmd == "token":
+        print(token(secret(a.state), a.slot))
+    else:
+        sys.stdout.write(RENDER[a.format][0](nodes(a.state, a.slot)))
+
+
+if __name__ == "__main__":
+    main()
+VSUBPY
+  chmod 0755 "$1"
+}
+
+vsub_conf() {   # vsub_conf KEY -> value from server.conf (empty if unset)
+  python3 - "$VSUB_STATE/server.conf" "$1" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2], "")
+    print("1" if v is True else ("" if v is False else v))
+except Exception:
+    pass
+PY
+}
+
+vsub_has_nodes() {   # vsub_has_nodes [PROTO]
+  local d="$VSUB_STATE/nodes${1:+/$1}"
+  [ -d "$d" ] && [ -n "$(find "$d" -name '*.json' 2>/dev/null | head -n1)" ]
+}
+
+vsub_port_owner() {   # tcp listeners on PORT (process names), empty if free
+  ss -H -ltnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$"' \
+    | grep -o 'users:(("[^"]*"' | sed 's/users:(("//' | sort -u | tr '\n' ' ' || true
+}
+
+# resolve VSUB_PORT / VSUB_TLS / VSUB_HOST from options + the stored config;
+# validates everything before the main script changes the system
+vsub_plan() {
+  [ "$SUB" = "1" ] || return 0
+  local old_port; old_port="$(vsub_conf port)"
+  if [ "$SUB_PORT_SET" = "1" ]; then VSUB_PORT="$SUB_PORT"
+  else VSUB_PORT="${old_port:-$VSUB_DEFAULT_PORT}"; fi
+  case "$VSUB_PORT" in ''|*[!0-9]*) die "--sub-port must be a number" ;; esac
+  [ "$VSUB_PORT" -ge 1 ] && [ "$VSUB_PORT" -le 65535 ] || die "--sub-port out of range"
+  [ "$VSUB_PORT" = "${PORT:-}" ] && [ "${VSUB_SELF_PROTO:-tcp}" = "tcp" ] \
+    && die "--sub-port $VSUB_PORT equals the VPN port; pick another one"
+  local own; own="$(vsub_port_owner "$VSUB_PORT")"
+  if [ -n "$own" ] && ! { [ "$VSUB_PORT" = "$old_port" ] && systemctl is-active --quiet vpn-sub 2>/dev/null; }; then
+    die "subscription port tcp/$VSUB_PORT is busy ($own); use --sub-port N or --no-sub"
+  fi
+  VSUB_TLS="0"; VSUB_HOST=""; VSUB_CERT_SRC=""
+  if [ -n "$SUB_CERT$SUB_KEY" ]; then
+    [ -n "$SUB_CERT" ] && [ -n "$SUB_KEY" ] || die "--sub-cert and --sub-key must be given together"
+    [ -n "$SUB_DOMAIN" ] || die "--sub-cert/--sub-key need --sub-domain (the name in the certificate)"
+    [ -r "$SUB_CERT" ] && [ -r "$SUB_KEY" ] || die "cannot read --sub-cert/--sub-key"
+    VSUB_TLS="1"; VSUB_HOST="$SUB_DOMAIN"; VSUB_CERT_SRC="provided"
+  elif [ -n "$SUB_DOMAIN" ]; then
+    [ -f "/etc/letsencrypt/live/$SUB_DOMAIN/fullchain.pem" ] \
+      || die "no Let's Encrypt certificate for $SUB_DOMAIN in /etc/letsencrypt/live (get one first, e.g. deploy-hysteria2.sh --domain $SUB_DOMAIN, or pass --sub-cert/--sub-key)"
+    VSUB_TLS="1"; VSUB_HOST="$SUB_DOMAIN"; VSUB_CERT_SRC="letsencrypt"
+  elif [ "$(vsub_conf tls)" = "1" ] && [ -f "$VSUB_STATE/tls/cert.pem" ]; then
+    VSUB_TLS="1"; VSUB_HOST="$(vsub_conf host)"; VSUB_CERT_SRC="$(vsub_conf cert_src)"
+  fi
+  if [ "$VSUB_TLS" = "0" ]; then
+    case "$PUB_IP" in *:*) VSUB_HOST="[$PUB_IP]" ;; *) VSUB_HOST="$PUB_IP" ;; esac
+  fi
+  return 0
+}
+
+vsub_url() {   # vsub_url SLOT [FORMAT]
+  local scheme="http" tok
+  [ "$VSUB_TLS" = "1" ] && scheme="https"
+  tok="$(python3 "$VSUB_PY" token --state "$VSUB_STATE" --slot "$1")"
+  printf '%s://%s:%s/sub/%s%s\n' "$scheme" "$VSUB_HOST" "$VSUB_PORT" "$tok" "${2:+?format=$2}"
+}
+
+vsub_fw_allow() {   # tagged rule for tcp/PORT, same backends as the scripts
+  local port="$1" done_any=0 tgt fam="" tbl="" chain="" rules
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep "Status: active" >/dev/null; then
+    ufw allow "${port}/tcp" comment "$VSUB_FW_TAG" >/dev/null 2>&1 || ufw allow "${port}/tcp" >/dev/null 2>&1 || true
+    done_any=1
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -C INPUT -p tcp --dport "$port" -m comment --comment "$VSUB_FW_TAG" -j ACCEPT >/dev/null 2>&1 || \
+      iptables -I INPUT -p tcp --dport "$port" -m comment --comment "$VSUB_FW_TAG" -j ACCEPT
+    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+    done_any=1
+  fi
+  if [ "$done_any" = "0" ] && command -v nft >/dev/null 2>&1; then
+    tgt="$(nft list chains 2>/dev/null | awk '/^table /{f=$2;t=$3} /^[[:space:]]*chain /{c=$2} /hook input/{if(!d){print f,t,c;d=1}}')"
+    [ -n "$tgt" ] && read -r fam tbl chain <<<"$tgt" || true
+    if [ -z "$fam" ]; then
+      nft add table inet filter 2>/dev/null || true
+      nft add chain inet filter input '{ type filter hook input priority 0 ; policy accept ; }' 2>/dev/null || true
+      fam=inet; tbl=filter; chain=input
+    fi
+    rules="$(nft list chain "$fam" "$tbl" "$chain" 2>/dev/null || true)"
+    grep -Eq "tcp dport ${port} .*comment \"${VSUB_FW_TAG}\"" <<<"$rules" || \
+      nft add rule "$fam" "$tbl" "$chain" tcp dport "$port" accept comment "\"$VSUB_FW_TAG\"" 2>/dev/null || true
+    nft list ruleset > /etc/nftables.conf 2>/dev/null && systemctl enable nftables >/dev/null 2>&1 || true
+  fi
+  log "firewall: allowed tcp/${port} for subscriptions"
+}
+
+vsub_fw_remove() {   # vsub_fw_remove PORT -> drop every rule tagged vpn-sub
+  local port="$1" line rules fam tbl chain h
+  if [ -n "$port" ] && command -v ufw >/dev/null 2>&1; then
+    ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    rules="$(iptables -S INPUT 2>/dev/null || true)"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      local -a args
+      read -ra args <<<"${line/-A INPUT/-D INPUT}"
+      iptables "${args[@]}" >/dev/null 2>&1 || true
+    done < <(grep -E -- "--comment \"?${VSUB_FW_TAG}\"?( |$)" <<<"$rules" || true)
+    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    while read -r fam tbl chain h; do
+      [ -n "$h" ] && nft delete rule "$fam" "$tbl" "$chain" handle "$h" 2>/dev/null || true
+    done < <(nft -a list ruleset 2>/dev/null | awk -v t="\"$VSUB_FW_TAG\"" '
+      /^table / { fam=$2; tbl=$3 }
+      /^[[:space:]]*chain / { chain=$2 }
+      index($0, "comment " t) { for (i=1;i<=NF;i++) if ($i=="handle") print fam, tbl, chain, $(i+1) }')
+    [ -s /etc/nftables.conf ] && nft list ruleset > /etc/nftables.conf 2>/dev/null || true
+  fi
+}
+
+vsub_write_le_hook() {
+  mkdir -p "$(dirname "$VSUB_LE_HOOK")"
+  cat > "$VSUB_LE_HOOK" <<EOF
+#!/bin/sh
+# installed by deploy-xray.sh / deploy-hysteria2.sh — renewed cert for vpn-sub
+[ "\${RENEWED_LINEAGE:-}" = "/etc/letsencrypt/live/${VSUB_HOST}" ] || exit 0
+install -m 0640 -o root -g ${VSUB_USER} "\$RENEWED_LINEAGE/fullchain.pem" ${VSUB_STATE}/tls/cert.pem
+install -m 0640 -o root -g ${VSUB_USER} "\$RENEWED_LINEAGE/privkey.pem"   ${VSUB_STATE}/tls/key.pem
+systemctl restart vpn-sub >/dev/null 2>&1 || true
+EOF
+  chmod 0755 "$VSUB_LE_HOOK"
+}
+
+# vsub_publish PROTO JSONL [STATE] -> one node per line, line N = slot N; stale slots removed
+vsub_publish() {
+  local src="$2" dir="${3:-$VSUB_STATE}/nodes/$1"
+  mkdir -p "$dir"
+  python3 - "$src" "$dir" <<'PY'
+import json, os, sys
+src, d = sys.argv[1:3]
+keep = set()
+for i, line in enumerate(open(src), 1):
+    line = line.strip()
+    if not line:
+        continue
+    json.loads(line)
+    with open(os.path.join(d, f"{i}.json"), "w") as f:
+        f.write(line + "\n")
+    keep.add(f"{i}.json")
+for fn in os.listdir(d):
+    if fn.endswith(".json") and fn not in keep:
+        os.remove(os.path.join(d, fn))
+PY
+}
+
+vsub_install() {   # install/refresh the service; call after vsub_publish
+  [ "$SUB" = "1" ] || return 0
+  local old_port; old_port="$(vsub_conf port)"
+  id "$VSUB_USER" >/dev/null 2>&1 || \
+    useradd --system --no-create-home --home-dir "$VSUB_STATE" --shell /usr/sbin/nologin "$VSUB_USER" 2>/dev/null || \
+    useradd -r -M -d "$VSUB_STATE" -s /usr/sbin/nologin "$VSUB_USER"
+  mkdir -p "$VSUB_STATE/nodes"
+  [ -s "$VSUB_STATE/secret" ] || { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$VSUB_STATE/secret"; echo >> "$VSUB_STATE/secret"; }
+  vsub_write_py "$VSUB_PY"
+  if [ "$VSUB_TLS" = "1" ]; then
+    mkdir -p "$VSUB_STATE/tls"
+    case "$VSUB_CERT_SRC" in
+      provided)
+        if [ -n "$SUB_CERT" ]; then
+          install -m 0640 "$SUB_CERT" "$VSUB_STATE/tls/cert.pem"
+          install -m 0640 "$SUB_KEY"  "$VSUB_STATE/tls/key.pem"
+        fi ;;
+      letsencrypt)
+        install -m 0640 "/etc/letsencrypt/live/$VSUB_HOST/fullchain.pem" "$VSUB_STATE/tls/cert.pem"
+        install -m 0640 "/etc/letsencrypt/live/$VSUB_HOST/privkey.pem"   "$VSUB_STATE/tls/key.pem"
+        vsub_write_le_hook ;;
+    esac
+  else
+    rm -rf "$VSUB_STATE/tls"; rm -f "$VSUB_LE_HOOK"
+  fi
+  python3 - "$VSUB_STATE/server.conf" "$VSUB_PORT" "$VSUB_TLS" "$VSUB_HOST" "$VSUB_CERT_SRC" <<'PY'
+import json, sys
+f, port, tls, host, src = sys.argv[1:6]
+json.dump({"port": int(port), "tls": tls == "1", "host": host, "cert_src": src}, open(f, "w"), indent=2)
+PY
+  chown -R root:"$VSUB_USER" "$VSUB_STATE"
+  chmod 0750 "$VSUB_STATE" "$VSUB_STATE/nodes" "$VSUB_STATE"/nodes/* 2>/dev/null || true
+  find "$VSUB_STATE" -type f -exec chmod 0640 {} + 2>/dev/null || true
+  [ -d "$VSUB_STATE/tls" ] && chmod 0750 "$VSUB_STATE/tls"
+  local caps=""
+  [ "$VSUB_PORT" -lt 1024 ] && caps="AmbientCapabilities=CAP_NET_BIND_SERVICE"
+  cat > "$VSUB_UNIT" <<EOF
+[Unit]
+Description=VPN subscription server (deploy-xray.sh / deploy-hysteria2.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${VSUB_USER}
+Group=${VSUB_USER}
+ExecStart=/usr/bin/env python3 ${VSUB_PY} serve --state ${VSUB_STATE}
+${caps}
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=${VSUB_STATE}
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable vpn-sub >/dev/null 2>&1 || true
+  systemctl restart vpn-sub
+  sleep 1
+  systemctl is-active --quiet vpn-sub || { warn "vpn-sub did not start: journalctl -u vpn-sub -n 30"; return 1; }
+  if [ -n "$old_port" ] && [ "$old_port" != "$VSUB_PORT" ]; then vsub_fw_remove "$old_port"; fi
+  vsub_fw_allow "$VSUB_PORT"
+  log "subscription server active on tcp/${VSUB_PORT} ($([ "$VSUB_TLS" = "1" ] && echo "https, $VSUB_HOST" || echo http))"
+}
+
+vsub_remove() {   # stop and delete the whole service (when no protocol uses it)
+  local port; port="$(vsub_conf port)"
+  systemctl stop vpn-sub >/dev/null 2>&1 || true
+  systemctl disable vpn-sub >/dev/null 2>&1 || true
+  rm -f "$VSUB_UNIT" "$VSUB_LE_HOOK"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed vpn-sub >/dev/null 2>&1 || true
+  vsub_fw_remove "$port"
+  rm -rf "$VSUB_STATE" "$VSUB_LIB"
+  id "$VSUB_USER" >/dev/null 2>&1 && userdel "$VSUB_USER" >/dev/null 2>&1 || true
+  log "subscription server removed (no protocol publishes to it anymore)"
+}
+
+vsub_unpublish() {   # vsub_unpublish PROTO
+  [ -d "$VSUB_STATE/nodes/$1" ] || return 0
+  rm -rf "$VSUB_STATE/nodes/$1"
+  log "subscriptions: removed $1 profiles"
+  if vsub_has_nodes; then
+    systemctl restart vpn-sub >/dev/null 2>&1 || true
+  else
+    vsub_remove
+  fi
+}
+
+vsub_fetch() {   # vsub_fetch SLOT FORMAT -> body on stdout, via 127.0.0.1
+  local url
+  url="$(vsub_url "$1" "$2")"
+  if [ "$VSUB_TLS" = "1" ]; then
+    curl -fsS --noproxy "*" --max-time 10 --resolve "${VSUB_HOST}:${VSUB_PORT}:127.0.0.1" "$url"
+  else
+    curl -fsS --noproxy "*" --max-time 10 "http://127.0.0.1:${VSUB_PORT}/${url#*://*/}"
+  fi
+}
+
+# vsub_selftest PROTO FIRST_URI -> every format of slot 1 is served and carries this protocol
+vsub_selftest() {
+  local b64 clash sb
+  b64="$(vsub_fetch 1 base64 2>/dev/null)" || { warn "subscription self-test: no answer on tcp/${VSUB_PORT}"; return 1; }
+  printf '%s' "$b64" | base64 -d 2>/dev/null | grep -qF "$2" \
+    || { warn "subscription self-test: base64 list lacks the $1 link"; return 1; }
+  clash="$(vsub_fetch 1 clash 2>/dev/null)" && grep -q '^proxies:' <<<"$clash" \
+    || { warn "subscription self-test: bad Clash profile"; return 1; }
+  sb="$(vsub_fetch 1 singbox 2>/dev/null)" && python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["outbounds"])>3' <<<"$sb" \
+    || { warn "subscription self-test: bad sing-box profile"; return 1; }
+  log "subscription self-test OK (base64, clash, sing-box)"
+}
+
+vsub_preview() {   # vsub_preview PROTO JSONL OUTDIR -> user 1's profiles rendered locally (dry-run)
+  local st f; st="$(mktmp)"
+  vsub_write_py "$st/server.py"
+  vsub_publish "$1" "$2" "$st"
+  mkdir -p "$3"
+  for f in base64 clash singbox; do
+    python3 "$st/server.py" render --state "$st" --slot 1 --format "$f" > "$3/sub-1.$f"
+  done
+  log "dry-run: subscription profiles of user 1 written to $3/sub-1.{base64,clash,singbox}"
+}
+
+vsub_write_list() {   # vsub_write_list N LABEL... -> $WORKDIR/subscriptions.txt
+  local n="$1" i out="$WORKDIR/subscriptions.txt"; shift
+  {
+    echo "# Subscriptions served by vpn-sub (tcp/${VSUB_PORT}). Subscription N = user N of every"
+    echo "# protocol on this server (Xray VLESS-Reality and/or Hysteria2)."
+    echo "#   auto     : base64 list (v2rayN, v2rayNG, Hiddify, Happ, Streisand, Shadowrocket, NekoBox,"
+    echo "#              Karing, V2Box, FoXray); Clash and sing-box apps are detected by User-Agent"
+    echo "#   clash    : Clash Verge Rev, FlClash, Clash Meta for Android, mihomo, Stash"
+    echo "#   singbox  : sing-box apps (SFA, SFI, SFM), sing-box >= 1.12"
+    for i in $(seq 1 "$n"); do
+      echo
+      echo "# $i: ${1:-user $i}"
+      echo "auto:    $(vsub_url "$i")"
+      echo "clash:   $(vsub_url "$i" clash)"
+      echo "singbox: $(vsub_url "$i" singbox)"
+      shift || true
+    done
+  } > "$out"
+  chmod 0600 "$out"
+  log "subscription URLs saved to $out"
+}
+
+vsub_check() {   # vsub_check PROTO -> prints [OK]/[!!] lines, returns the number of issues
+  local proto="$1" issues=0 body
+  vsub_has_nodes "$proto" || { log "  [--] subscriptions: not published for $proto"; return 0; }
+  VSUB_PORT="$(vsub_conf port)"; VSUB_TLS="$(vsub_conf tls)"; VSUB_HOST="$(vsub_conf host)"
+  if systemctl is-active --quiet vpn-sub 2>/dev/null; then log "  [OK] vpn-sub (subscriptions) active on tcp/${VSUB_PORT}"
+  else warn "  [!!] vpn-sub (subscriptions) is NOT active"; issues=$((issues+1)); fi
+  body="$(vsub_fetch 1 plain 2>/dev/null || true)"
+  if [ -n "$body" ]; then log "  [OK] subscription #1 answers ($(grep -c '://' <<<"$body") link(s))"
+  else warn "  [!!] subscription #1 does not answer"; issues=$((issues+1)); fi
+  local fw ok=0
+  fw="$(ufw status 2>/dev/null; iptables -S INPUT 2>/dev/null; nft list ruleset 2>/dev/null)"
+  grep -qE "(^${VSUB_PORT}/tcp|--dport ${VSUB_PORT} .*ACCEPT|tcp dport ${VSUB_PORT} .*accept)" <<<"$fw" && ok=1
+  if [ "$ok" = "1" ]; then log "  [OK] firewall allows tcp/${VSUB_PORT} (subscriptions)"
+  else warn "  [!!] no firewall rule for tcp/${VSUB_PORT} (subscriptions)"; issues=$((issues+1)); fi
+  return "$issues"
+}
+
+vsub_fix() {   # restart the service and re-open its port
+  [ -f "$VSUB_UNIT" ] || return 0
+  if ! systemctl is-active --quiet vpn-sub 2>/dev/null; then
+    systemctl restart vpn-sub >/dev/null 2>&1 || true
+    sleep 1
+    systemctl is-active --quiet vpn-sub && log "  [fixed] vpn-sub restarted" || warn "  [!!] vpn-sub still down: journalctl -u vpn-sub -n 30"
+  fi
+  local p; p="$(vsub_conf port)"
+  [ -n "$p" ] && vsub_fw_allow "$p"
+}
+# <<< vpn-sub: shared subscription server <<<
+
+# one node per user (line N = user N), in every format vpn-sub serves
+sub_nodes() {
+  python3 - "$PUB_IP" "$PORT" "$HY_HOST" "$PINNED" "${PIN:-}" "${CERT_PATH:-}" "${OBFS_PW:-}" "$HOP" \
+           "${#USERS[@]}" "${USERS[@]}" "${PASSES[@]}" <<'PY'
+import json, sys
+from urllib.parse import quote
+ip, port, sni, pinned, pin, certf, obfs, hop, n = sys.argv[1:10]
+n = int(n); users = sys.argv[10:10+n]; passes = sys.argv[10+n:10+2*n]
+port = int(port)
+host = f"[{ip}]" if ":" in ip else ip
+pem = ""
+if pinned == "1" and certf:
+    try:
+        pem = open(certf).read().strip()
+    except OSError:
+        pass
+name = f"Hysteria2 {ip}"
+for u, p in zip(users, passes):
+    q = "sni=" + quote(sni, safe="")
+    if pinned == "1":
+        q += f"&insecure=1&pinSHA256={pin}"
+    if obfs:
+        q += "&obfs=salamander&obfs-password=" + quote(obfs, safe="")
+    ui = quote(u, safe="") + ":" + quote(p, safe="")
+    uris = [f"hysteria2://{ui}@{host}:{port}/?{q}#{quote(name)}"]
+    if hop:
+        uris.append(f"hysteria2://{ui}@{host}:{port},{hop}/?{q}#{quote(name + ' hop')}")
+    clash = {"name": name, "type": "hysteria2", "server": ip, "port": port,
+             "password": f"{u}:{p}", "sni": sni, "udp": True}
+    if hop:
+        clash["ports"] = f"{port},{hop}"
+        clash["hop-interval"] = "30"
+    if pinned == "1":
+        clash["fingerprint"] = pin          # certificate pinning (sha256)
+    if obfs:
+        clash["obfs"] = "salamander"
+        clash["obfs-password"] = obfs
+    tls = {"enabled": True, "server_name": sni, "alpn": ["h3"]}
+    if pem:
+        tls["certificate"] = pem.splitlines()   # trust exactly this self-signed cert
+    sbox = {"type": "hysteria2", "tag": name, "server": ip, "password": f"{u}:{p}", "tls": tls}
+    if hop:
+        sbox["server_ports"] = [hop.replace("-", ":")]
+        sbox["hop_interval"] = "30s"
+    else:
+        sbox["server_port"] = port
+    if obfs:
+        sbox["obfs"] = {"type": "salamander", "password": obfs}
+    print(json.dumps({"proto": "hysteria2", "server": ip, "uris": uris,
+                      "clash": [clash], "singbox": [sbox]}))
+PY
+}
+
+# publish (or withdraw, with --no-sub) this server's profiles in vpn-sub
+publish_subs() {
+  if [ "$SUB" != "1" ]; then
+    vsub_unpublish hysteria2
+    rm -f "$WORKDIR/subscriptions.txt"
+    return 0
+  fi
+  local f; f="$(mktmp)/nodes.jsonl"
+  sub_nodes > "$f"
+  vsub_publish hysteria2 "$f"
+  vsub_install || return 1
+  vsub_selftest hysteria2 "hysteria2://$(urlenc "${USERS[0]}"):" || return 1
+  vsub_write_list "${#USERS[@]}" "${USERS[@]}"
+}
+
 # ---------- E2E self-test ----------
 self_test() {
   log "end-to-end self-test (hysteria client -> 127.0.0.1:${PORT}/udp)"
@@ -944,6 +1698,9 @@ check_setup() {
     [ "${errs:-0}" -gt 0 ] && log "  [--] ${errs} error line(s) since last start: journalctl -u $UNIT_NAME -n 50"
   fi
 
+  vsub_check hysteria2
+  issues=$((issues + $?))
+
   echo
   if [ "$issues" -eq 0 ]; then log "check: no problems found"; return 0; fi
   warn "check: $issues issue(s) found (see above)"
@@ -979,6 +1736,7 @@ fix_setup() {
   HARDEN="1"; harden_network
   open_firewall
   apply_hop
+  vsub_has_nodes hysteria2 && vsub_fix
 
   echo
   log "re-checking after repairs"
@@ -1003,6 +1761,7 @@ uninstall() {
 
   remove_firewall
   unharden_network
+  vsub_unpublish hysteria2
   if [ -f "$LE_HOOK" ]; then
     rm -f "$LE_HOOK"
     log "removed LE deploy hook; the certificate stays (certbot delete --cert-name ${ST_DOMAIN:-<domain>})"
@@ -1084,12 +1843,17 @@ if [ "$DRY_RUN" = "1" ]; then
   write_config "$D/config.yaml"
   write_links
   write_client_config "$WORKDIR/client.yaml" "${PUB_IP}:${PORT}${HOP:+,$HOP}" "${USERS[0]}" "${PASSES[0]}" "127.0.0.1:1080" "127.0.0.1:10809"
+  if [ "$SUB" = "1" ]; then
+    SUBF="$(mktmp)/nodes.jsonl"; sub_nodes > "$SUBF"
+    vsub_preview hysteria2 "$SUBF" "$WORKDIR/dry-run-sub"
+  fi
   echo "--- config: $D/config.yaml ; client: $WORKDIR/client.yaml ---"
   echo "--- links ---"; cat "$WORKDIR/links.txt"
   exit 0
 fi
 
 check_coexistence
+vsub_plan
 install_hy
 ensure_user
 mkdir -p "$CONF_DIR/certs"
@@ -1140,6 +1904,8 @@ if [ "$SKIP_TEST" != "1" ] && ! self_test; then
   exit 2
 fi
 verify_neighbours || warn "Hysteria2 is up, but check the other services (--check of their scripts)"
+SUB_OK="1"
+publish_subs || { SUB_OK="0"; warn "subscriptions are not available (the VPN itself works); see above"; }
 
 echo
 log "DONE. Hysteria2 links:"
@@ -1156,4 +1922,13 @@ log "config: $CFG   links: $WORKDIR/links.txt   client: $WORKDIR/client.yaml"
 [ "$HARDEN" = "1" ] && log "hardening: $SYSCTL_FILE"
 [ -n "$XRAY_PORTS" ] && log "Xray untouched (tcp ${XRAY_PORTS% })"
 [ -n "$TT_PORT" ] && log "TrustTunnel untouched (tcp+udp $TT_PORT)"
+if [ "$SUB" = "1" ] && [ "$SUB_OK" = "1" ]; then
+  echo
+  log "subscriptions (one per user; v2rayN/v2rayNG/Hiddify/Happ/Streisand/Shadowrocket/NekoBox,"
+  log "Clash Verge/FlClash/mihomo and sing-box apps): $WORKDIR/subscriptions.txt"
+  log "subscription for ${USERS[0]}: $(vsub_url 1)"
+  if command -v qrencode >/dev/null 2>&1; then
+    qrencode -t ANSIUTF8 "$(vsub_url 1)" || true
+  fi
+fi
 exit 0
